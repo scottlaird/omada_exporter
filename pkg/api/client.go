@@ -90,10 +90,12 @@ type NetworkClient struct {
 	SignalLevel float64 `json:"signalLevel"`
 	SignalNoise float64 `json:"snr"`
 	WifiMode    float64 `json:"wifiMode"`
-	Ssid        string  `json:"ssid"`
-	Rssi        float64 `json:"rssi"`
-	TrafficDown float64 `json:"trafficDown"`
-	TrafficUp   float64 `json:"trafficUp"`
-	RxRate      float64 `json:"rxRate"`
-	TxRate      float64 `json:"txRate"`
+	// RadioId is nil if the controller didn't send it.
+	RadioId     *float64 `json:"radioId"`
+	Ssid        string   `json:"ssid"`
+	Rssi        float64  `json:"rssi"`
+	TrafficDown float64  `json:"trafficDown"`
+	TrafficUp   float64  `json:"trafficUp"`
+	RxRate      float64  `json:"rxRate"`
+	TxRate      float64  `json:"txRate"`
 }
