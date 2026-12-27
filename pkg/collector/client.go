@@ -17,6 +17,7 @@ type clientCollector struct {
 	omadaClientTrafficUp             *prometheus.Desc
 	omadaClientTxRate                *prometheus.Desc
 	omadaClientRxRate                *prometheus.Desc
+	omadaClientUptimeSeconds         *prometheus.Desc
 	omadaClientConnectedTotal        *prometheus.Desc
 	client                           *api.Client
 }
@@ -30,6 +31,7 @@ func (c *clientCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.omadaClientTrafficUp
 	ch <- c.omadaClientTxRate
 	ch <- c.omadaClientRxRate
+	ch <- c.omadaClientUptimeSeconds
 	ch <- c.omadaClientConnectedTotal
 }
 
@@ -103,6 +105,7 @@ func (c *clientCollector) Collect(ch chan<- prometheus.Metric) {
 			CollectWirelessMetrics(c.omadaClientTrafficUp, prometheus.CounterValue, item.TrafficUp)
 			CollectWirelessMetrics(c.omadaClientTxRate, prometheus.GaugeValue, item.TxRate)
 			CollectWirelessMetrics(c.omadaClientRxRate, prometheus.GaugeValue, item.RxRate)
+			CollectWirelessMetrics(c.omadaClientUptimeSeconds, prometheus.GaugeValue, item.Uptime)
 
 			totals[wifiMode] += 1
 			ch <- prometheus.MustNewConstMetric(c.omadaClientDownloadActivityBytes, prometheus.GaugeValue, item.Activity,
@@ -175,6 +178,12 @@ func NewClientCollector(c *api.Client) *clientCollector {
 
 		omadaClientRxRate: prometheus.NewDesc("omada_client_rx_rate",
 			"RX rate of wireless client.",
+			client_labels,
+			nil,
+		),
+
+		omadaClientUptimeSeconds: prometheus.NewDesc("omada_client_uptime_seconds",
+			"How long the wireless client has been connected.",
 			client_labels,
 			nil,
 		),

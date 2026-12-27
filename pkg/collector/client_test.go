@@ -29,8 +29,9 @@ func TestFormatWifiMode(t *testing.T) {
 }
 
 // fakeController returns a server that acts like an Omada controller with
-// the given clients.
-func fakeController(t *testing.T, clients string) *httptest.Server {
+// the given clients.  replies are extra paths under the site, and their
+// responses.
+func fakeController(t *testing.T, clients string, replies ...[2]string) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	reply := func(path, body string) {
@@ -42,9 +43,25 @@ func fakeController(t *testing.T, clients string) *httptest.Server {
 	reply("/cid/api/v2/loginStatus", `{"errorCode":0,"result":{"login":true}}`)
 	reply("/cid/api/v2/users/current", `{"errorCode":0,"result":{"privilege":{"sites":[{"key":"site","name":"Test"}]}}}`)
 	reply("/cid/api/v2/sites/site/clients", `{"errorCode":0,"result":{"data":[`+clients+`]}}`)
+	for _, r := range replies {
+		reply("/cid/api/v2/sites/site"+r[0], r[1])
+	}
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	return server
+}
+
+// scrape returns the collector's metrics in Prometheus' text format.
+func scrape(t *testing.T, c prometheus.Collector) string {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(c)
+	recorder := httptest.NewRecorder()
+	promhttp.HandlerFor(registry, promhttp.HandlerOpts{}).ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", recorder.Code, recorder.Body)
+	}
+	return recorder.Body.String()
 }
 
 func TestClientModeAndBand(t *testing.T) {
@@ -54,20 +71,14 @@ func TestClientModeAndBand(t *testing.T) {
 		{"name":"ax5-2","wireless":true,"wifiMode":6,"radioId":2},
 		{"name":"ax6","wireless":true,"wifiMode":6,"radioId":3},
 		{"name":"be24","wireless":true,"wifiMode":8,"radioId":0},
-		{"name":"be6","wireless":true,"wifiMode":9,"radioId":3},
+		{"name":"be6","wireless":true,"wifiMode":9,"radioId":3,"uptime":4135},
 		{"name":"noradio","wireless":true,"wifiMode":6},
 		{"name":"wired","wireless":false,"port":5}`)
 	client, err := api.Configure(&config.Config{Host: server.URL, Site: "Test", Timeout: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry := prometheus.NewRegistry()
-	registry.MustRegister(NewClientCollector(client))
-	recorder := httptest.NewRecorder()
-	promhttp.HandlerFor(registry, promhttp.HandlerOpts{}).ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status %d: %s", recorder.Code, recorder.Body)
-	}
+	metrics := scrape(t, NewClientCollector(client))
 
 	// Labels are in alphabetical order.
 	for _, tc := range []struct{ metric, client, band, mode string }{
@@ -78,11 +89,12 @@ func TestClientModeAndBand(t *testing.T) {
 		{"omada_client_rssi_dbm", "be24", "2.4GHz", "802.11beg"},
 		{"omada_client_rssi_dbm", "be6", "6GHz", "802.11bea"},
 		{"omada_client_rssi_dbm", "noradio", "", "802.11axa"},
+		{"omada_client_uptime_seconds", "be6", "6GHz", "802.11bea"},
 		{"omada_client_download_activity_bytes", "be6", "6GHz", "802.11bea"},
 		{"omada_client_download_activity_bytes", "wired", "", ""},
 	} {
 		found := false
-		for _, line := range strings.Split(recorder.Body.String(), "\n") {
+		for _, line := range strings.Split(metrics, "\n") {
 			if strings.HasPrefix(line, tc.metric+"{") &&
 				strings.Contains(line, fmt.Sprintf(`client=%q`, tc.client)) &&
 				strings.Contains(line, fmt.Sprintf(`band=%q`, tc.band)) &&
@@ -93,5 +105,9 @@ func TestClientModeAndBand(t *testing.T) {
 		if !found {
 			t.Errorf("no %s for client %q with band %q and mode %q", tc.metric, tc.client, tc.band, tc.mode)
 		}
+	}
+
+	if want := "} 4135\n"; !strings.Contains(metrics, want) {
+		t.Errorf("no client uptime of 4135 seconds")
 	}
 }

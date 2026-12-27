@@ -120,6 +120,7 @@ omada:
 | omada_client_traffic_up_bytes | Total bytes sent by wireless client. | client vendor ip mac host_name site site_id connection_mode wifi_mode ap_name ssid vlan_id band |
 | omada_client_tx_rate | TX rate of wireless client. | client vendor ip mac host_name site site_id connection_mode wifi_mode ap_name ssid vlan_id band |
 | omada_client_rx_rate | RX rate of wireless client. | client vendor ip mac host_name site site_id connection_mode wifi_mode ap_name ssid vlan_id band |
+| omada_client_uptime_seconds | How long the wireless client has been connected. | client vendor ip mac host_name site site_id connection_mode wifi_mode ap_name ssid vlan_id band |
 | omada_client_connected_total | Total number of connected clients. | site site_id connection_mode wifi_mode |
 | omada_controller_uptime_seconds | Uptime of the controller. | controller_name model controller_version firmware_version mac site site_id |
 | omada_controller_storage_used_bytes | Storage used on the controller. | storage_name controller_name model controller_version firmware_version mac site site_id |
@@ -139,3 +140,20 @@ omada:
 | omada_port_link_speed_mbps | Port link speed in mbps. This is the capability of the connection, not the active throughput. | device device_mac client vendor switch_port name switch_mac switch_id vlan_id profile site site_id |
 | omada_port_link_rx | Bytes recieved on a port. | device device_mac client vendor switch_port name switch_mac switch_id vlan_id profile site site_id |
 | omada_port_link_tx | Bytes transmitted on a port. | device device_mac client vendor switch_port name switch_mac switch_id vlan_id profile site site_id |
+| omada_radio_enabled | A boolean on whether the radio is on. | device mac radio band site site_id |
+| omada_radio_channel | The radio's primary channel number. | device mac radio band site site_id |
+| omada_radio_channel_width_mhz | The width of the radio's channel in MHz. | device mac radio band site site_id |
+| omada_radio_tx_power_dbm | The radio's transmit power in dBm. | device mac radio band site site_id |
+| omada_radio_tx_utilization_percentage | Percentage of time that the radio spends sending. | device mac radio band site site_id |
+| omada_radio_rx_utilization_percentage | Percentage of time that the radio spends receiving. | device mac radio band site site_id |
+| omada_radio_interference_percentage | Percentage of time that the channel is in use by other networks or interference. | device mac radio band site site_id |
+| omada_radio_rx_bytes_total | Bytes received by the radio. | device mac radio band site site_id |
+| omada_radio_tx_bytes_total | Bytes sent by the radio. | device mac radio band site site_id |
+| omada_radio_rx_packets_total | Packets received by the radio. | device mac radio band site site_id |
+| omada_radio_tx_packets_total | Packets sent by the radio. | device mac radio band site site_id |
+| omada_radio_rx_dropped_total | Received packets that the radio dropped. | device mac radio band site site_id |
+| omada_radio_tx_dropped_total | Packets that the radio dropped instead of sending. | device mac radio band site site_id |
+| omada_radio_rx_errors_total | Packets received with errors. | device mac radio band site site_id |
+| omada_radio_tx_errors_total | Packets that the radio failed to send. | device mac radio band site site_id |
+| omada_radio_rx_retries_total | Packets received that were retries. | device mac radio band site site_id |
+| omada_radio_tx_retries_total | Packets that the radio had to send again. | device mac radio band site site_id |
