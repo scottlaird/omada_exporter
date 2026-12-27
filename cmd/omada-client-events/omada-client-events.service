@@ -1,0 +1,18 @@
+[Unit]
+Description=Copy Omada client events to Vector
+After=network-online.target vector.service
+Wants=network-online.target
+
+[Service]
+# The credentials file is readable only by root; systemd passes in a copy.
+LoadCredential=omada.json:/etc/omada-client-events.json
+EnvironmentFile=/etc/default/omada-client-events
+ExecStart=/usr/local/bin/omada-client-events -credentials ${CREDENTIALS_DIRECTORY}/omada.json -state ${STATE_DIRECTORY}/state.json $ARGS
+DynamicUser=yes
+StateDirectory=omada-client-events
+ProtectHome=yes
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
