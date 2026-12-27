@@ -11,34 +11,31 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
 	// overlap is how far each poll reaches back before the previous one, for
-	// events that show up in the controller late.
+	// sessions that the controller records late.
 	overlap = 10 * time.Minute
 	// maxWindow limits how far back a poll goes after a long outage.
 	maxWindow = 7 * 24 * time.Hour
+	// startSlack is how much two reports of one session's start may differ.
+	// The online list gives it to the second, so they're rarely equal.
+	startSlack = 2 * time.Second
+	// maxSessions is how many sessions to remember for each client.
+	maxSessions = 10
 )
-
-var eventNames = map[int]string{
-	0: "connect", 1: "disconnect", 2: "roam", 3: "block",
-	100: "wired-connect", 101: "wired-disconnect", 102: "wired-block",
-	200: "auth-success", 201: "auth-failure", 202: "unblock",
-}
 
 // event is the JSON sent to the sink.
 type event struct {
 	Time    time.Time         `json:"time"`
-	Event   string            `json:"event"`
+	Event   string            `json:"event"` // connect, disconnect or roam
 	Message string            `json:"message"`
 	Attrs   map[string]string `json:"attrs"`
-
-	key string
 }
 
 type sink interface {
@@ -53,14 +50,11 @@ type poller struct {
 	backfill time.Duration
 
 	siteID string
+	polled bool // whether a poll has succeeded in this process
 }
 
-// person is what's known about a client besides its events.
-type person struct{ name, ssid string }
-
-// poll sends all events since the last complete poll that haven't been sent,
-// and returns how many that was. If some clients can't be read, it sends the
-// others' events and returns an error; the next poll covers the same period.
+// poll sends what happened since the last successful poll, and returns how
+// many events that was. After an error, the next poll covers the same period.
 func (p *poller) poll(ctx context.Context, now time.Time) (sent int, err error) {
 	defer func() {
 		if err != nil {
@@ -76,164 +70,201 @@ func (p *poller) poll(ctx context.Context, now time.Time) (sent int, err error) 
 		p.siteID = id
 	}
 	from := now.Add(-p.backfill)
-	if !p.state.Done.IsZero() {
-		from = p.state.Done.Add(-overlap)
+	if !p.state.LastPoll.IsZero() {
+		from = p.state.LastPoll.Add(-overlap)
 	}
 	if oldest := now.Add(-maxWindow); from.Before(oldest) {
 		log.Printf("skipping events from %s to %s", from.Format(time.RFC3339), oldest.Format(time.RFC3339))
 		from = oldest
 	}
 
-	aps := map[string]string{}
-	devs, err := p.client.devices(ctx, p.siteID)
-	if err != nil {
-		return 0, err
-	}
-	for _, d := range devs {
-		aps[normalizeMAC(d.MAC)] = d.Name
-	}
-
-	// Clients that dropped off are only in the past connections, and clients
-	// that stayed on are only in the online list.
-	people := map[string]person{}
 	past, err := p.client.pastConnections(ctx, p.siteID, from, now)
 	if err != nil {
 		return 0, err
-	}
-	for _, c := range past {
-		if c.SSID != "" {
-			people[c.MAC] = person{c.Name, c.SSID}
-		}
 	}
 	online, err := p.client.onlineClients(ctx, p.siteID)
 	if err != nil {
 		return 0, err
 	}
-	for _, c := range online {
-		if c.Wireless {
-			name := c.Name
-			if name == "" {
-				name = c.HostName
-			}
-			people[c.MAC] = person{name, c.SSID}
-		}
+	if !p.polled {
+		log.Printf("connected to the controller: %d wireless clients online, %d sessions ended since %s",
+			len(online), len(past), from.Format(time.RFC3339))
 	}
 
-	var events []event
-	var failed int
-	var lastErr error
-	for mac, who := range people {
-		tl, err := p.client.timeline(ctx, p.siteID, mac, from, now)
-		if err != nil {
-			if ctx.Err() != nil {
-				return 0, err
-			}
-			failed++
-			lastErr = err
-			continue
-		}
-		for _, t := range tl {
-			e := newEvent(mac, who, aps, t)
-			if e.Time.Before(from.Truncate(time.Millisecond)) {
-				continue // sent by an earlier poll, and maybe forgotten since
-			}
-			if _, ok := p.state.Sent[e.key]; !ok {
-				events = append(events, e)
-			}
+	st, err := p.state.clone()
+	if err != nil {
+		return 0, err
+	}
+	events := st.update(past, online, from)
+	st.LastPoll = now
+	for id, t := range st.Ended {
+		if t.Before(now.Add(-2 * overlap)) {
+			delete(st.Ended, id)
 		}
 	}
-	sort.Slice(events, func(i, j int) bool { return events[i].Time.Before(events[j].Time) })
-
 	if len(events) > 0 {
 		if err := p.sink.send(ctx, events); err != nil {
 			return 0, err
 		}
-		for _, e := range events {
-			p.state.Sent[e.key] = e.Time
-		}
 	}
-	if failed == 0 {
-		p.state.Done = now
-		for k, t := range p.state.Sent {
-			if t.Before(now.Add(-2 * overlap)) {
-				delete(p.state.Sent, k)
-			}
-		}
-	}
-	if err := p.state.save(); err != nil {
-		return len(events), err
-	}
-	if failed > 0 {
-		return len(events), fmt.Errorf("couldn't read %d of %d clients: %w", failed, len(people), lastErr)
-	}
-	return len(events), nil
+	p.state = st
+	p.polled = true
+	return len(events), st.save()
 }
 
-var macRE = regexp.MustCompile(`(?i)\b[0-9a-f]{2}([-:][0-9a-f]{2}){5}\b`)
+// state is what has to survive a restart.
+type state struct {
+	LastPoll time.Time `json:"last_poll"`
+	// Ended holds the IDs and end times of recently reported sessions.
+	Ended map[string]time.Time `json:"ended"`
+	// Clients is keyed by MAC address.
+	Clients map[string]*clientState `json:"clients"`
+
+	path string
+}
+
+type clientState struct {
+	// Sessions holds the last few sessions whose connect has been dealt with.
+	Sessions []session `json:"sessions"`
+	// AP is where the client was when last seen online, in the session that
+	// started at APStart.
+	AP      string    `json:"ap"`
+	APStart time.Time `json:"ap_start"`
+}
+
+type session struct {
+	Start time.Time `json:"start"`
+	Ended bool      `json:"ended,omitempty"`
+}
+
+func sameStart(a, b time.Time) bool {
+	d := a.Sub(b)
+	return d <= startSlack && d >= -startSlack
+}
+
+func (s *state) client(mac string) *clientState {
+	c := s.Clients[mac]
+	if c == nil {
+		c = &clientState{}
+		s.Clients[mac] = c
+	}
+	return c
+}
+
+func (c *clientState) add(x session) {
+	c.Sessions = append(c.Sessions, x)
+	if n := len(c.Sessions); n > maxSessions {
+		c.Sessions = c.Sessions[n-maxSessions:]
+	}
+}
+
+// ended records a finished session, and reports whether it was never seen
+// online. Each finished session is a separate one, however close their starts.
+func (c *clientState) ended(start time.Time) bool {
+	for i, x := range c.Sessions {
+		if !x.Ended && sameStart(x.Start, start) {
+			c.Sessions[i].Ended = true
+			return false
+		}
+	}
+	c.add(session{start, true})
+	return true
+}
+
+// online records a session that's in progress, and reports whether it's new.
+// The online list can lag behind, and still hold a session that has ended.
+func (c *clientState) online(start time.Time) bool {
+	for _, x := range c.Sessions {
+		if sameStart(x.Start, start) {
+			return false
+		}
+	}
+	c.add(session{start, false})
+	return true
+}
+
+// update records what the controller reported and returns the events since
+// from that are new, oldest first.
+func (s *state) update(past []pastConnection, online []onlineClient, from time.Time) []event {
+	var events []event
+	add := func(t time.Time, name, client, did string, attrs map[string]string) {
+		for k, v := range attrs {
+			if v == "" {
+				delete(attrs, k)
+			}
+		}
+		events = append(events, event{Time: t, Event: name, Message: client + ": " + did, Attrs: attrs})
+	}
+
+	sort.SliceStable(past, func(i, j int) bool { return past[i].FirstSeen < past[j].FirstSeen })
+	for _, c := range past {
+		start, end := fromMillis(c.FirstSeen), fromMillis(c.LastSeen)
+		if _, ok := s.Ended[c.ID]; ok || c.SSID == "" || end.Before(from) {
+			continue
+		}
+		s.Ended[c.ID] = end
+		mac := normalizeMAC(c.MAC)
+		name := clientName(mac, c.Name)
+		attrs := func() map[string]string {
+			return map[string]string{
+				"client_mac": mac, "client_name": name, "client_ip": c.IP, "ssid": c.SSID, "ap": c.APName,
+				"association_ms": strconv.FormatInt(c.AssociationTime, 10),
+			}
+		}
+		if s.client(mac).ended(start) && !start.Before(from) {
+			add(start, "connect", name, "connected to "+c.APName+" ("+c.SSID+")", attrs())
+		}
+		a := attrs()
+		a["connected_at"] = start.Format(time.RFC3339Nano)
+		a["duration_s"] = strconv.FormatInt(c.Duration, 10)
+		a["download_bytes"] = strconv.FormatInt(c.Download, 10)
+		a["upload_bytes"] = strconv.FormatInt(c.Upload, 10)
+		add(end, "disconnect", name, fmt.Sprintf("disconnected from %s (%s) after %s",
+			c.APName, c.SSID, time.Duration(c.Duration)*time.Second), a)
+	}
+
+	for _, c := range online {
+		if !c.Wireless {
+			continue
+		}
+		mac := normalizeMAC(c.MAC)
+		name := clientName(mac, c.Name, c.HostName)
+		seen := fromMillis(c.LastSeen)
+		start := seen.Add(-time.Duration(c.Uptime) * time.Second)
+		attrs := map[string]string{
+			"client_mac": mac, "client_name": name, "client_ip": c.IP, "ssid": c.SSID, "ap": c.APName,
+		}
+		cs := s.client(mac)
+		isNew := cs.online(start)
+		if isNew && !start.Before(from) {
+			add(start, "connect", name, "connected to "+c.APName+" ("+c.SSID+")", attrs)
+		} else if cs.AP != "" && cs.AP != c.APName && sameStart(cs.APStart, start) {
+			attrs["old_ap"] = cs.AP
+			add(seen, "roam", name, "roamed from "+cs.AP+" to "+c.APName+" ("+c.SSID+")", attrs)
+		}
+		cs.AP, cs.APStart = c.APName, start
+	}
+
+	sort.SliceStable(events, func(i, j int) bool { return events[i].Time.Before(events[j].Time) })
+	return events
+}
+
+func fromMillis(ms int64) time.Time { return time.Unix(ms/1000, ms%1000*int64(time.Millisecond)).UTC() }
 
 // normalizeMAC returns mac in the form used by the access points' own logs.
 func normalizeMAC(mac string) string {
 	return strings.ToLower(strings.ReplaceAll(mac, "-", ":"))
 }
 
-func newEvent(mac string, who person, aps map[string]string, t timelineEvent) event {
-	name, ok := eventNames[t.Type]
-	if !ok {
-		name = fmt.Sprintf("type-%d", t.Type)
-	}
-	client := normalizeMAC(mac)
-	attrs := map[string]string{"client_mac": client}
-	for k, v := range t.Attributes {
-		if v == nil {
-			continue
-		}
-		s, ok := v.(string)
-		if !ok {
-			b, err := json.Marshal(v)
-			if err != nil {
-				continue
-			}
-			s = string(b)
-		}
-		if macRE.MatchString(s) {
-			s = normalizeMAC(s)
-		}
-		if s != "" {
-			attrs[k] = s
+// clientName returns the first usable name. The controller uses the MAC
+// address as the name of a client that has none.
+func clientName(mac string, names ...string) string {
+	for _, n := range names {
+		if n != "" && normalizeMAC(n) != mac {
+			return n
 		}
 	}
-	if who.name != "" {
-		attrs["client_name"] = who.name
-	}
-	if attrs["ssid_name"] == "" && who.ssid != "" {
-		// Where the client is now, or was last; the event itself doesn't say.
-		attrs["last_ssid"] = who.ssid
-	}
-	for k, name := range map[string]string{"dev_mac": "ap", "old_dev_mac": "old_ap"} {
-		if ap := aps[attrs[k]]; ap != "" {
-			attrs[name] = ap
-		}
-	}
-
-	// "Roaming from [ap:AA-...] to [ap:BB-...]" with names instead of MACs.
-	label := who.name
-	if label == "" {
-		label = client
-	}
-	content := macRE.ReplaceAllStringFunc(t.Content, func(m string) string {
-		m = normalizeMAC(m)
-		if ap := aps[m]; ap != "" {
-			return ap
-		}
-		return m
-	})
-	return event{
-		Time:    time.Unix(0, t.Time*int64(time.Millisecond)).UTC(),
-		Event:   name,
-		Message: label + ": " + content,
-		Attrs:   attrs,
-		key:     fmt.Sprintf("%s %d %d %s", client, t.Time, t.Type, t.Content),
-	}
+	return mac
 }
 
 type httpSink struct {
@@ -268,16 +299,6 @@ func (s *httpSink) send(ctx context.Context, events []event) error {
 	return nil
 }
 
-// state is what has to survive a restart.
-type state struct {
-	// Done is the end of the last poll that read every client.
-	Done time.Time `json:"done"`
-	// Sent holds the keys and times of recently sent events.
-	Sent map[string]time.Time `json:"sent"`
-
-	path string
-}
-
 func loadState(path string) (*state, error) {
 	s := &state{path: path}
 	b, err := os.ReadFile(path)
@@ -287,10 +308,31 @@ func loadState(path string) (*state, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if s.Sent == nil {
-		s.Sent = map[string]time.Time{}
-	}
+	s.init()
 	return s, nil
+}
+
+func (s *state) init() {
+	if s.Ended == nil {
+		s.Ended = map[string]time.Time{}
+	}
+	if s.Clients == nil {
+		s.Clients = map[string]*clientState{}
+	}
+}
+
+// clone returns a deep copy.
+func (s *state) clone() (*state, error) {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	c := &state{path: s.path}
+	if err := json.Unmarshal(b, c); err != nil {
+		return nil, err
+	}
+	c.init()
+	return c, nil
 }
 
 func (s *state) save() error {

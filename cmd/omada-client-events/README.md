@@ -3,10 +3,14 @@
 Copies wireless client events (connects, disconnects and roams between access points) from an Omada controller to an HTTP endpoint, such as Vector's `http_server` source, as newline-delimited JSON. The controller doesn't offer these events through syslog.
 
 ```json
-{"time":"2026-12-27T11:55:00Z","event":"roam","message":"phone: Roaming from [ap:wap-attic] to [ap:wap-tvroom]","attrs":{"client_mac":"aa:aa:aa:aa:aa:01","client_name":"phone","old_ap":"wap-attic","ap":"wap-tvroom"}}
+{"time":"2026-12-27T11:55:00Z","event":"roam","message":"phone: roamed from wap-attic to wap-tvroom (home)","attrs":{"client_mac":"aa:aa:aa:aa:aa:01","client_name":"phone","ssid":"home","old_ap":"wap-attic","ap":"wap-tvroom"}}
 ```
 
-It polls once a minute and needs Omada controller 6.x. Events are sent once each, and it picks up where it left off after a restart. A crash at the wrong moment can repeat a few events.
+It polls once a minute, and works the events out from the controller's lists of finished sessions and online clients. Client history has to be enabled in the controller. Tested with controller 6.3.
+
+- Connects and disconnects carry the controller's own times. A disconnect also has the session's start, length and traffic.
+- A roam is an online client whose access point changed during a session. Its time can be a minute late, and only the last of several roams between two polls is seen. A client that starts a new session on another access point shows up as a disconnect and a connect.
+- Events are sent once each, and it picks up where it left off after a restart. A crash at the wrong moment can repeat a few.
 
 ## Setup
 

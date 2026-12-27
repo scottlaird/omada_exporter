@@ -35,34 +35,33 @@ type apiError struct {
 
 func (e *apiError) Error() string { return fmt.Sprintf("controller error %d: %s", e.Code, e.Msg) }
 
-// wirelessClient is a client that is online now.
-type wirelessClient struct {
+// onlineClient is a client that is connected now.
+type onlineClient struct {
 	MAC      string `json:"mac"`
 	Name     string `json:"name"`
 	HostName string `json:"hostName"`
 	Wireless bool   `json:"wireless"`
 	SSID     string `json:"ssid"`
-	APMAC    string `json:"apMac"`
 	APName   string `json:"apName"`
+	IP       string `json:"ip"`
+	LastSeen int64  `json:"lastSeen"` // Unix milliseconds
+	Uptime   int64  `json:"uptime"`   // seconds, as of LastSeen
 }
 
 // pastConnection is a finished session.
 type pastConnection struct {
-	MAC  string `json:"mac"`
-	Name string `json:"name"`
-	SSID string `json:"ssid"` // empty for wired clients
-}
-
-type device struct {
-	MAC  string `json:"mac"`
-	Name string `json:"name"`
-}
-
-type timelineEvent struct {
-	Time       int64                  `json:"time"` // Unix milliseconds
-	Type       int                    `json:"eventType"`
-	Content    string                 `json:"content"`
-	Attributes map[string]interface{} `json:"attributes"`
+	ID              string `json:"id"`
+	MAC             string `json:"mac"`
+	Name            string `json:"name"`
+	SSID            string `json:"ssid"` // empty for wired clients
+	APName          string `json:"deviceName"`
+	IP              string `json:"ip"`
+	FirstSeen       int64  `json:"firstSeen"`       // Unix milliseconds
+	LastSeen        int64  `json:"lastSeen"`        // Unix milliseconds
+	Duration        int64  `json:"duration"`        // seconds
+	AssociationTime int64  `json:"associationTime"` // milliseconds
+	Download        int64  `json:"download"`        // bytes
+	Upload          int64  `json:"upload"`          // bytes
 }
 
 // do sends a request and decodes the "result" field of the reply into out.
@@ -207,11 +206,11 @@ func (c *client) siteID(ctx context.Context, name string) (string, error) {
 	return "", fmt.Errorf("no site named %q", name)
 }
 
-func (c *client) onlineClients(ctx context.Context, site string) ([]wirelessClient, error) {
-	var all []wirelessClient
+func (c *client) onlineClients(ctx context.Context, site string) ([]onlineClient, error) {
+	var all []onlineClient
 	q := url.Values{"filters.wireless": {"true"}}
 	err := c.getAll(ctx, "/sites/"+site+"/clients", q, func(b json.RawMessage) (int, error) {
-		var page []wirelessClient
+		var page []onlineClient
 		err := json.Unmarshal(b, &page)
 		all = append(all, page...)
 		return len(page), err
@@ -219,6 +218,7 @@ func (c *client) onlineClients(ctx context.Context, site string) ([]wirelessClie
 	return all, err
 }
 
+// pastConnections returns the sessions that ended in the given period.
 func (c *client) pastConnections(ctx context.Context, site string, from, to time.Time) ([]pastConnection, error) {
 	var all []pastConnection
 	q := url.Values{"filters.timeStart": {millis(from)}, "filters.timeEnd": {millis(to)}}
@@ -228,30 +228,6 @@ func (c *client) pastConnections(ctx context.Context, site string, from, to time
 		all = append(all, page...)
 		return len(page), err
 	})
-	return all, err
-}
-
-func (c *client) devices(ctx context.Context, site string) ([]device, error) {
-	var all []device
-	err := c.getAll(ctx, "/sites/"+site+"/devices", nil, func(b json.RawMessage) (int, error) {
-		var page []device
-		err := json.Unmarshal(b, &page)
-		all = append(all, page...)
-		return len(page), err
-	})
-	return all, err
-}
-
-func (c *client) timeline(ctx context.Context, site, mac string, from, to time.Time) ([]timelineEvent, error) {
-	var r []struct {
-		Events []timelineEvent `json:"events"`
-	}
-	q := url.Values{"start": {millis(from)}, "end": {millis(to)}, "type": {"0"}}
-	err := c.get(ctx, "/sites/"+site+"/clients/"+url.PathEscape(mac)+"/client-timeline", q, &r)
-	var all []timelineEvent
-	for _, x := range r {
-		all = append(all, x.Events...)
-	}
 	return all, err
 }
 

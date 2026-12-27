@@ -10,44 +10,41 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 )
 
-const (
-	phone  = "AA-AA-AA-AA-AA-01" // online
-	laptop = "AA-AA-AA-AA-AA-02" // gone
-	wired  = "AA-AA-AA-AA-AA-03"
-	attic  = "BB-BB-BB-BB-BB-01"
-	tvroom = "BB-BB-BB-BB-BB-02"
-)
+const phoneMAC = "AA-AA-AA-AA-AA-01"
+
+var start = time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
 
 // controller is a fake Omada controller.
 type controller struct {
-	token     string // the only valid one
-	logins    int
-	timelines map[string][]timelineEvent
-	broken    map[string]bool // MACs whose timeline fails
-	asked     map[string]bool // MACs whose timeline was requested
-	from      int64           // start of the last timeline request
+	token  string // the only valid one
+	logins int
+	past   []pastConnection
+	online []onlineClient
+	from   int64 // start of the last request for past connections
 }
 
 func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	reply := func(result string) { fmt.Fprintf(w, `{"errorCode":0,"result":%s}`, result) }
-	list := func(items ...string) {
+	reply := func(result interface{}) {
+		b, _ := json.Marshal(result)
+		fmt.Fprintf(w, `{"errorCode":0,"result":%s}`, b)
+	}
+	// list serves one entry per page, to exercise paging.
+	list := func(n int, item func(int) interface{}) {
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-		// One entry per page, to exercise paging.
-		data := ""
-		if page >= 1 && page <= len(items) {
-			data = items[page-1]
+		data := []interface{}{}
+		if page >= 1 && page <= n {
+			data = append(data, item(page-1))
 		}
-		reply(fmt.Sprintf(`{"totalRows":%d,"data":[%s]}`, len(items), data))
+		reply(map[string]interface{}{"totalRows": n, "data": data})
 	}
 
 	switch r.URL.Path {
 	case "/api/info":
-		reply(`{"omadacId":"cid"}`)
+		reply(map[string]string{"omadacId": "cid"})
 		return
 	case "/openapi/authorize/token":
 		var b map[string]string
@@ -57,33 +54,21 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		c.logins++
-		reply(fmt.Sprintf(`{"accessToken":%q,"expiresIn":7200}`, c.token))
+		reply(map[string]interface{}{"accessToken": c.token, "expiresIn": 7200})
 		return
 	}
 	if r.Header.Get("Authorization") != "AccessToken="+c.token {
 		fmt.Fprint(w, `{"errorCode":-44113,"msg":"bad token"}`)
 		return
 	}
-	const site = "/openapi/v1/cid/sites/s1"
-	switch p := r.URL.Path; {
-	case p == "/openapi/v1/cid/sites":
-		list(`{"siteId":"s1","name":"Home"}`)
-	case p == site+"/devices":
-		list(`{"mac":"`+attic+`","name":"wap-attic"}`, `{"mac":"`+tvroom+`","name":"wap-tvroom"}`)
-	case p == site+"/clients":
-		list(`{"mac":"`+phone+`","name":"phone","wireless":true,"ssid":"home"}`, `{"mac":"`+wired+`","name":"nas","wireless":false}`)
-	case p == site+"/insight/past-connection":
-		list(`{"mac":"`+laptop+`","name":"laptop","ssid":"guest"}`, `{"mac":"`+wired+`","name":"nas"}`)
-	case strings.HasSuffix(p, "/client-timeline"):
-		mac := strings.Split(p, "/")[7]
-		c.asked[mac] = true
-		c.from, _ = strconv.ParseInt(r.URL.Query().Get("start"), 10, 64)
-		if c.broken[mac] {
-			fmt.Fprint(w, `{"errorCode":-1,"msg":"General error."}`)
-			return
-		}
-		b, _ := json.Marshal(c.timelines[mac])
-		reply(`[{"mac":"` + mac + `","events":` + string(b) + `}]`)
+	switch r.URL.Path {
+	case "/openapi/v1/cid/sites":
+		list(1, func(int) interface{} { return map[string]string{"siteId": "s1", "name": "Home"} })
+	case "/openapi/v1/cid/sites/s1/clients":
+		list(len(c.online), func(i int) interface{} { return c.online[i] })
+	case "/openapi/v1/cid/sites/s1/insight/past-connection":
+		c.from, _ = strconv.ParseInt(r.URL.Query().Get("filters.timeStart"), 10, 64)
+		list(len(c.past), func(i int) interface{} { return c.past[i] })
 	default:
 		http.NotFound(w, r)
 	}
@@ -102,37 +87,36 @@ func (s *fakeSink) send(_ context.Context, e []event) error {
 	return nil
 }
 
-func (s *fakeSink) messages() []string {
+// take returns the messages received since the last call.
+func (s *fakeSink) take() []string {
 	var m []string
 	for _, e := range s.got {
-		m = append(m, e.Message)
+		m = append(m, e.Time.Sub(start).String()+" "+e.Message)
 	}
+	s.got = nil
 	return m
 }
 
-var start = time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+func ms(d time.Duration) int64 { return start.Add(d).UnixNano() / 1e6 }
 
-func ago(d time.Duration) int64 { return start.Add(-d).UnixNano() / 1e6 }
+// onAP is the phone as listed at time now, in a session that began at since.
+func onAP(ap string, since, now time.Duration) onlineClient {
+	return onlineClient{
+		MAC: phoneMAC, Name: "phone", Wireless: true, SSID: "home", APName: ap,
+		LastSeen: ms(now), Uptime: int64((now - since) / time.Second),
+	}
+}
+
+func ended(id, ap string, from, to time.Duration) pastConnection {
+	return pastConnection{
+		ID: id, MAC: phoneMAC, Name: "phone", SSID: "home", APName: ap,
+		FirstSeen: ms(from), LastSeen: ms(to), Duration: int64((to - from) / time.Second),
+	}
+}
 
 func setup(t *testing.T) (*poller, *controller, *fakeSink) {
 	t.Helper()
-	fake := &controller{
-		token:  "t1",
-		broken: map[string]bool{},
-		asked:  map[string]bool{},
-		timelines: map[string][]timelineEvent{
-			phone: {{
-				Time: ago(5 * time.Minute), Type: 2,
-				Content:    "Roaming from [ap:" + attic + "] to [ap:" + tvroom + "]",
-				Attributes: map[string]interface{}{"old_dev_mac": attic, "dev_mac": tvroom},
-			}},
-			laptop: {{
-				Time: ago(8 * time.Minute), Type: 1,
-				Content:    "Disconnected from [ap:" + attic + "]",
-				Attributes: map[string]interface{}{"dev_mac": attic},
-			}},
-		},
-	}
+	fake := &controller{token: "t1"}
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 	st, err := loadState(filepath.Join(t.TempDir(), "state.json"))
@@ -145,48 +129,114 @@ func setup(t *testing.T) (*poller, *controller, *fakeSink) {
 	return &poller{client: c, sink: s, state: st, backfill: time.Hour}, fake, s
 }
 
-func check(t *testing.T, p *poller, now time.Time, want int) {
+// check polls and compares the messages sent with want.
+func check(t *testing.T, p *poller, now time.Duration, want ...string) {
 	t.Helper()
-	got, err := p.poll(context.Background(), now)
-	if err != nil {
-		t.Fatalf("poll: %v", err)
+	if _, err := p.poll(context.Background(), start.Add(now)); err != nil {
+		t.Fatalf("poll at %v: %v", now, err)
 	}
-	if got != want {
-		t.Errorf("poll sent %d events, want %d", got, want)
-	}
-}
-
-func TestPoll(t *testing.T) {
-	p, fake, s := setup(t)
-	check(t, p, start, 2)
-
-	want := []string{
-		"laptop: Disconnected from [ap:wap-attic]",
-		"phone: Roaming from [ap:wap-attic] to [ap:wap-tvroom]",
-	}
-	if got := s.messages(); !reflect.DeepEqual(got, want) {
-		t.Errorf("messages = %q, want %q", got, want)
-	}
-	wantAttrs := map[string]string{
-		"client_mac": "aa:aa:aa:aa:aa:01", "client_name": "phone", "last_ssid": "home",
-		"old_dev_mac": "bb:bb:bb:bb:bb:01", "old_ap": "wap-attic",
-		"dev_mac": "bb:bb:bb:bb:bb:02", "ap": "wap-tvroom",
-	}
-	if got := s.got[1].Attrs; !reflect.DeepEqual(got, wantAttrs) {
-		t.Errorf("attrs = %v, want %v", got, wantAttrs)
-	}
-	if got := s.got[1].Event; got != "roam" {
-		t.Errorf("event = %q, want roam", got)
-	}
-	if fake.asked[wired] {
-		t.Error("asked for a wired client's timeline")
+	if got := p.sink.(*fakeSink).take(); !reflect.DeepEqual(got, want) {
+		t.Errorf("poll at %v sent %q, want %q", now, got, want)
 	}
 }
 
-func TestPollSendsEachEventOnce(t *testing.T) {
+func TestSession(t *testing.T) {
 	p, fake, _ := setup(t)
-	check(t, p, start, 2)
-	check(t, p, start.Add(time.Minute), 0)
+	const m = time.Minute
+
+	fake.online = []onlineClient{onAP("attic", -2*m, 0)}
+	check(t, p, 0, "-2m0s phone: connected to attic (home)")
+
+	fake.online = []onlineClient{onAP("attic", -2*m, m)}
+	check(t, p, m)
+
+	fake.online = []onlineClient{onAP("garage", -2*m, 2*m)}
+	check(t, p, 2*m, "2m0s phone: roamed from attic to garage (home)")
+
+	// The session ends, and the start is reported slightly differently.
+	fake.online = nil
+	fake.past = []pastConnection{ended("1", "garage", -2*m+700*time.Millisecond, 2*m+30*time.Second)}
+	check(t, p, 3*m, "2m30s phone: disconnected from garage (home) after 4m29s")
+	check(t, p, 4*m)
+
+	// Reconnecting to another access point is a new session, not a roam.
+	fake.online = []onlineClient{onAP("attic", 4*m+10*time.Second, 5*m)}
+	check(t, p, 5*m, "4m10s phone: connected to attic (home)")
+}
+
+func TestSessionBetweenPolls(t *testing.T) {
+	p, fake, s := setup(t)
+	fake.past = []pastConnection{ended("1", "attic", -30*time.Second, -10*time.Second)}
+	if _, err := p.poll(context.Background(), start); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.got) != 2 {
+		t.Fatalf("got %d events, want 2", len(s.got))
+	}
+	if got, want := s.got[0].Event, "connect"; got != want {
+		t.Errorf("first event = %q, want %q", got, want)
+	}
+	want := map[string]string{
+		"client_mac": "aa:aa:aa:aa:aa:01", "client_name": "phone", "ssid": "home", "ap": "attic",
+		"association_ms": "0", "connected_at": "2026-12-27T11:59:30Z", "duration_s": "20",
+		"download_bytes": "0", "upload_bytes": "0",
+	}
+	if got := s.got[1].Attrs; !reflect.DeepEqual(got, want) {
+		t.Errorf("disconnect attrs = %v, want %v", got, want)
+	}
+}
+
+func TestSessionsCloseTogether(t *testing.T) {
+	p, fake, _ := setup(t)
+	fake.past = []pastConnection{
+		ended("1", "attic", -10*time.Second, -10*time.Second),
+		ended("2", "attic", -9*time.Second, -9*time.Second),
+	}
+	check(t, p, 0,
+		"-10s phone: connected to attic (home)", "-10s phone: disconnected from attic (home) after 0s",
+		"-9s phone: connected to attic (home)", "-9s phone: disconnected from attic (home) after 0s")
+}
+
+func TestSessionEndsDuringPoll(t *testing.T) {
+	// The old session ends after the past connections are read, so the new one
+	// is seen online first.
+	p, fake, _ := setup(t)
+	const m = time.Minute
+	fake.online = []onlineClient{onAP("attic", -5*m, 0)}
+	check(t, p, 0, "-5m0s phone: connected to attic (home)")
+	fake.online = []onlineClient{onAP("attic", 50*time.Second, m)}
+	check(t, p, m, "50s phone: connected to attic (home)")
+	fake.past = []pastConnection{ended("1", "attic", -5*m, 45*time.Second)}
+	check(t, p, 2*m, "45s phone: disconnected from attic (home) after 5m45s")
+}
+
+func TestLongSession(t *testing.T) {
+	p, fake, _ := setup(t)
+	const day = 24 * time.Hour
+	// It began before the period covered, so only its end is news.
+	fake.online = []onlineClient{onAP("attic", -9*day, 0)}
+	check(t, p, 0)
+	fake.online = nil
+	fake.past = []pastConnection{ended("1", "attic", -9*day, 30*time.Second)}
+	check(t, p, time.Minute, "30s phone: disconnected from attic (home) after 216h0m30s")
+}
+
+func TestIgnoresWiredClients(t *testing.T) {
+	p, fake, _ := setup(t)
+	wired := onAP("", -time.Minute, 0)
+	wired.Wireless = false
+	fake.online = []onlineClient{wired}
+	c := ended("1", "switch", -time.Minute, 0)
+	c.SSID = ""
+	fake.past = []pastConnection{c}
+	check(t, p, 0)
+}
+
+func TestSendsEachEventOnce(t *testing.T) {
+	p, fake, _ := setup(t)
+	fake.past = []pastConnection{ended("1", "attic", -8*time.Minute, -5*time.Minute)}
+	check(t, p, 0, "-8m0s phone: connected to attic (home)", "-5m0s phone: disconnected from attic (home) after 3m0s")
+	check(t, p, time.Minute)
 
 	// A new process carries on from the saved state.
 	st, err := loadState(p.state.path)
@@ -194,66 +244,46 @@ func TestPollSendsEachEventOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.state = st
-	check(t, p, start.Add(2*time.Minute), 0)
+	check(t, p, 2*time.Minute)
 
-	// One that turns up late is still sent.
-	fake.timelines[phone] = append(fake.timelines[phone], timelineEvent{Time: ago(3 * time.Minute), Type: 1, Content: "late"})
-	check(t, p, start.Add(3*time.Minute), 1)
-
-	// The fake returns everything whatever the period, so old events mustn't
-	// be sent again once they've been dropped from the state.
+	// The fake returns everything whatever the period, so this also covers
+	// sessions that have been dropped from the state.
 	for i := 1; i <= 6; i++ {
-		check(t, p, start.Add(time.Duration(i)*15*time.Minute), 0)
+		check(t, p, time.Duration(i)*8*time.Minute)
 	}
-	if n := len(p.state.Sent); n != 0 {
-		t.Errorf("state still holds %d old events, want 0", n)
+	if n := len(p.state.Ended); n != 0 {
+		t.Errorf("state still holds %d ended sessions, want 0", n)
 	}
 }
 
-func TestPollRetriesAfterSinkError(t *testing.T) {
-	p, _, s := setup(t)
+func TestRetriesAfterSinkError(t *testing.T) {
+	p, fake, s := setup(t)
+	fake.online = []onlineClient{onAP("attic", -time.Minute, 0)}
 	s.err = errors.New("down")
 	if _, err := p.poll(context.Background(), start); err == nil {
 		t.Fatal("poll succeeded, want an error")
 	}
 	s.err = nil
-	check(t, p, start.Add(time.Minute), 2)
+	check(t, p, time.Minute, "-1m0s phone: connected to attic (home)")
 }
 
-func TestPollRetriesFailedClient(t *testing.T) {
-	p, fake, s := setup(t)
-	fake.broken[laptop] = true
-	n, err := p.poll(context.Background(), start)
-	if err == nil {
-		t.Fatal("poll succeeded, want an error")
-	}
-	if n != 1 {
-		t.Errorf("sent %d events, want the other client's 1", n)
-	}
-	fake.broken[laptop] = false
-	check(t, p, start.Add(30*time.Minute), 1)
-	if got, want := len(s.got), 2; got != want {
-		t.Errorf("sent %d events in all, want %d", got, want)
-	}
-}
-
-func TestPollLogsInAgain(t *testing.T) {
+func TestLogsInAgain(t *testing.T) {
 	p, fake, _ := setup(t)
-	check(t, p, start, 2)
+	check(t, p, 0)
 	fake.token = "t2" // the old one is now invalid
 	if _, err := p.poll(context.Background(), start.Add(time.Minute)); err == nil {
 		t.Fatal("poll with a revoked token succeeded, want an error")
 	}
-	check(t, p, start.Add(2*time.Minute), 0)
+	check(t, p, 2*time.Minute)
 	if fake.logins != 2 {
 		t.Errorf("logged in %d times, want 2", fake.logins)
 	}
 }
 
-func TestPollWindow(t *testing.T) {
+func TestWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		done time.Time
+		last time.Time
 		want time.Time
 	}{
 		{"first run", time.Time{}, start.Add(-time.Hour)},
@@ -262,14 +292,28 @@ func TestPollWindow(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, fake, _ := setup(t)
-			p.state.Done = tc.done
-			if _, err := p.poll(context.Background(), start); err != nil {
-				t.Fatal(err)
-			}
-			if got := time.Unix(0, fake.from*1e6).UTC(); !got.Equal(tc.want) {
-				t.Errorf("asked for events from %v, want %v", got, tc.want)
+			p.state.LastPoll = tc.last
+			check(t, p, 0)
+			if got := fromMillis(fake.from); !got.Equal(tc.want) {
+				t.Errorf("asked for sessions from %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestClientName(t *testing.T) {
+	const mac = "aa:aa:aa:aa:aa:01"
+	for _, tc := range []struct {
+		names []string
+		want  string
+	}{
+		{[]string{"phone", "host"}, "phone"},
+		{[]string{phoneMAC, "host"}, "host"},
+		{[]string{phoneMAC, ""}, mac},
+	} {
+		if got := clientName(mac, tc.names...); got != tc.want {
+			t.Errorf("clientName(%q) = %q, want %q", tc.names, got, tc.want)
+		}
 	}
 }
 

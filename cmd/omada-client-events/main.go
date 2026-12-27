@@ -2,9 +2,10 @@
 // disconnects and roams) from an Omada controller to an HTTP endpoint, as
 // newline-delimited JSON.
 //
-// The controller doesn't offer these events through syslog, but its Open API
-// keeps a timeline for each client. This polls the timelines and sends each
-// event once.
+// The controller doesn't offer these events through syslog. This polls its Open
+// API for finished sessions and online clients, and works the events out from
+// those. The API also documents a timeline of events for each client, but
+// controller 6.3 always returns an empty one.
 package main
 
 import (
