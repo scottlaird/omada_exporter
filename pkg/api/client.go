@@ -98,4 +98,5 @@ type NetworkClient struct {
 	TrafficUp   float64  `json:"trafficUp"`
 	RxRate      float64  `json:"rxRate"`
 	TxRate      float64  `json:"txRate"`
+	Uptime      float64  `json:"uptime"`
 }
