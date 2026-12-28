@@ -10,6 +10,8 @@ It polls once a minute, and works the events out from the controller's lists of 
 
 - Connects and disconnects carry the controller's own times. A disconnect also has the session's start, length and traffic.
 - A roam is an online client whose access point changed during a session. Its time can be a minute late, and only the last of several roams between two polls is seen. A client that starts a new session on another access point shows up as a disconnect and a connect.
+- Events carry the client's band, channel, signal strength (`rssi_dbm`) and signal-to-noise ratio (`snr_db`) where they're known. On a disconnect, they're the last values seen while the client was online. A roam also has the values from the old access point, such as `old_rssi_dbm`. The controller refreshes these only every few minutes, so they can be out of date. Sessions too short to be seen online don't have them.
+- Events don't say why a client disconnected.
 - Events are sent once each, and it picks up where it left off after a restart. A crash at the wrong moment can repeat a few.
 
 ## Setup

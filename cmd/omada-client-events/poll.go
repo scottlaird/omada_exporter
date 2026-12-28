@@ -130,6 +130,46 @@ type clientState struct {
 	// started at APStart.
 	AP      string    `json:"ap"`
 	APStart time.Time `json:"ap_start"`
+	Radio   radio     `json:"radio"`
+}
+
+// radio is a client's connection as last reported by the controller. Unknown
+// values are empty.
+type radio struct {
+	Band    string `json:"band,omitempty"`
+	Channel string `json:"channel,omitempty"`
+	RSSI    string `json:"rssi,omitempty"`
+	SNR     string `json:"snr,omitempty"`
+}
+
+func newRadio(c onlineClient) radio {
+	var r radio
+	if c.RadioID != nil {
+		switch *c.RadioID {
+		case 0:
+			r.Band = "2.4GHz"
+		case 1, 2:
+			r.Band = "5GHz"
+		case 3:
+			r.Band = "6GHz"
+		}
+	}
+	if c.Channel != 0 {
+		r.Channel = strconv.Itoa(c.Channel)
+	}
+	if c.RSSI != 0 { // 0 dBm isn't a plausible reading
+		r.RSSI = strconv.Itoa(c.RSSI)
+		r.SNR = strconv.Itoa(c.SNR)
+	}
+	return r
+}
+
+// addTo adds the values to an event's attributes, with prefix before each name.
+func (r radio) addTo(attrs map[string]string, prefix string) {
+	attrs[prefix+"band"] = r.Band
+	attrs[prefix+"channel"] = r.Channel
+	attrs[prefix+"rssi_dbm"] = r.RSSI
+	attrs[prefix+"snr_db"] = r.SNR
 }
 
 type session struct {
@@ -219,6 +259,9 @@ func (s *state) update(past []pastConnection, online []onlineClient, from time.T
 		a["duration_s"] = strconv.FormatInt(c.Duration, 10)
 		a["download_bytes"] = strconv.FormatInt(c.Download, 10)
 		a["upload_bytes"] = strconv.FormatInt(c.Upload, 10)
+		if cs := s.client(mac); cs.AP == c.APName && sameStart(cs.APStart, start) {
+			cs.Radio.addTo(a, "")
+		}
 		add(end, "disconnect", name, fmt.Sprintf("disconnected from %s (%s) after %s",
 			c.APName, c.SSID, time.Duration(c.Duration)*time.Second), a)
 	}
@@ -234,15 +277,18 @@ func (s *state) update(past []pastConnection, online []onlineClient, from time.T
 		attrs := map[string]string{
 			"client_mac": mac, "client_name": name, "client_ip": c.IP, "ssid": c.SSID, "ap": c.APName,
 		}
+		now := newRadio(c)
+		now.addTo(attrs, "")
 		cs := s.client(mac)
 		isNew := cs.online(start)
 		if isNew && !start.Before(from) {
 			add(start, "connect", name, "connected to "+c.APName+" ("+c.SSID+")", attrs)
 		} else if cs.AP != "" && cs.AP != c.APName && sameStart(cs.APStart, start) {
 			attrs["old_ap"] = cs.AP
+			cs.Radio.addTo(attrs, "old_")
 			add(seen, "roam", name, "roamed from "+cs.AP+" to "+c.APName+" ("+c.SSID+")", attrs)
 		}
-		cs.AP, cs.APStart = c.APName, start
+		cs.AP, cs.APStart, cs.Radio = c.APName, start, now
 	}
 
 	sort.SliceStable(events, func(i, j int) bool { return events[i].Time.Before(events[j].Time) })
