@@ -352,3 +352,64 @@ func TestHTTPSink(t *testing.T) {
 		t.Error("send succeeded on a 503, want an error")
 	}
 }
+
+func TestRadio(t *testing.T) {
+	p, fake, sink := setup(t)
+	const m = time.Minute
+	with := func(c onlineClient, radioID, channel, rssi, snr int) onlineClient {
+		c.RadioID, c.Channel, c.RSSI, c.SNR = &radioID, channel, rssi, snr
+		return c
+	}
+	poll := func(now time.Duration) map[string]string {
+		t.Helper()
+		sink.got = nil
+		if _, err := p.poll(context.Background(), start.Add(now)); err != nil {
+			t.Fatalf("poll at %v: %v", now, err)
+		}
+		if len(sink.got) != 1 {
+			t.Fatalf("poll at %v sent %d events, want 1", now, len(sink.got))
+		}
+		return sink.got[0].Attrs
+	}
+	check := func(what string, attrs, want map[string]string) {
+		t.Helper()
+		for _, k := range []string{"band", "channel", "rssi_dbm", "snr_db", "old_band", "old_channel", "old_rssi_dbm", "old_snr_db"} {
+			got, ok := attrs[k]
+			if got != want[k] || (ok && got == "") {
+				t.Errorf("%s: %s = %q, want %q", what, k, got, want[k])
+			}
+		}
+	}
+
+	fake.online = []onlineClient{with(onAP("attic", -m, 0), 0, 6, -71, 20)}
+	check("connect", poll(0), map[string]string{"band": "2.4GHz", "channel": "6", "rssi_dbm": "-71", "snr_db": "20"})
+
+	fake.online = []onlineClient{with(onAP("den", -m, m), 3, 37, -60, 35)}
+	check("roam", poll(m), map[string]string{
+		"band": "6GHz", "channel": "37", "rssi_dbm": "-60", "snr_db": "35",
+		"old_band": "2.4GHz", "old_channel": "6", "old_rssi_dbm": "-71", "old_snr_db": "20",
+	})
+
+	// The values have to survive a restart.
+	st, err := loadState(p.state.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.state = st
+	fake.online = nil
+	fake.past = []pastConnection{ended("a", "den", -m, 90*time.Second)}
+	check("disconnect", poll(2*m), map[string]string{"band": "6GHz", "channel": "37", "rssi_dbm": "-60", "snr_db": "35"})
+
+	// A later session that was never seen online must not inherit them.
+	fake.past = append(fake.past, ended("b", "den", 130*time.Second, 150*time.Second))
+	sink.got = nil
+	if _, err := p.poll(context.Background(), start.Add(3*m)); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.got) != 2 {
+		t.Fatalf("short session sent %d events, want 2", len(sink.got))
+	}
+	for _, e := range sink.got {
+		check("short "+e.Event, e.Attrs, nil)
+	}
+}

@@ -46,6 +46,10 @@ type onlineClient struct {
 	IP       string `json:"ip"`
 	LastSeen int64  `json:"lastSeen"` // Unix milliseconds
 	Uptime   int64  `json:"uptime"`   // seconds, as of LastSeen
+	RadioID  *int   `json:"radioId"`
+	Channel  int    `json:"channel"`
+	RSSI     int    `json:"rssi"` // dBm
+	SNR      int    `json:"snr"`  // dB
 }
 
 // pastConnection is a finished session.
